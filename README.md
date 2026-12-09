@@ -108,8 +108,10 @@ codrop run  [<dir>] [--peer <endpoint-id>] [--detach]  watch <dir> and sync with
 codrop pair [<dir>] <endpoint-id>                      pair with a peer (trust it + dial it)
 codrop ignore [<dir>] <file|subdir|glob>               stop syncing matching paths (.codropignore)
 codrop id     [<dir>]                                  print <dir>'s stable endpoint id
-codrop status [<dir>]                                  show connected peers + sync state
+codrop status [<dir>] [--watch]                        show connected peers + sync state (--watch: live)
 codrop stop   [<dir>]                                  stop the daemon for <dir>
+codrop waifu  [<dir>] [<name>|off]                     list waifus, or pick the one `status` shows
+codrop waifu  show [<name>]                            preview a waifu's four moods
 codrop --help | --version
 ```
 
@@ -163,6 +165,42 @@ codrop stop ~/code          # stop it
   ignore file takes effect on the next `codrop run`.
 - **Git-friendly:** Codrop adds `.codrop/` to the folder's `.gitignore`, so its own state
   never lands in your commits.
+
+### Waifu mascots
+
+`codrop status` comes with a 2D anime waifu who acts out what the daemon is doing:
+**sending** (beaming, a letter flying off), **receiving** (sparkly-eyed, mail dropping in),
+**waiting** (all synced, humming), or **disconnected** (teary, under a rain cloud). Each folder
+picks its own:
+
+```bash
+codrop waifu                # meet the cast: hikari, yuki, mochi, kuro
+codrop waifu show kuro      # preview all four of her moods
+codrop waifu kuro           # she now watches over this folder (saved in .codrop/waifu)
+codrop status --watch       # live, animated status until ctrl-c
+codrop waifu off            # plain status, no mascot
+```
+
+She's drawn as a real inline image in terminals with an image protocol — **Ghostty, kitty,
+WezTerm, iTerm2**. Elsewhere (Terminal.app, tmux, screen) she falls back to pixel art; `NO_COLOR`
+gets a kaomoji, and piped output stays plain text, so scripts that read `codrop status` are
+unaffected. `CODROP_IMAGES=off` turns images off; `CODROP_IMAGES=kitty|iterm` forces a protocol
+for a terminal Codrop doesn't recognize.
+
+**Bring your own waifu:** drop PNGs named after the moods into a folder named after her —
+`~/.config/codrop/waifus/<name>/` for every synced folder, or `<dir>/.codrop/waifus/<name>/`
+for one:
+
+```
+~/.config/codrop/waifus/aoi/
+├── sending.png        # missing moods fall back to waiting.png
+├── receiving.png
+├── waiting.png
+├── disconnected.png
+└── lines.txt          # optional: what she says per mood, one line each, in the order above
+```
+
+Then `codrop waifu aoi`. A folder named after a built-in (e.g. `kuro/`) replaces her art.
 
 ## One-shot sync — `codrop-net`
 

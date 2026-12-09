@@ -2,6 +2,7 @@
 //!
 //!   codrop run <dir> [--peer <endpoint-id>]   # watch + sync continuously
 //!   codrop id  <dir>                           # print the dir's stable endpoint id
+//!   codrop status [<dir>] [--watch]            # daemon state, acted out by the folder's waifu
 //!
 //! Fuses the phases into one process: watches `<dir>` (Phase 0), keeps the content-addressed
 //! index (Phase 1), and syncs over iroh (Phase 2). Identity is a persisted key in
@@ -15,6 +16,8 @@
 //! Echo loops are impossible: an applied push lands in the index, so the watcher's `observe()`
 //! of that write is a no-op (content-addressing).
 
+mod waifu;
+
 use anyhow::{anyhow, Result};
 use codrop_sync_engine::{Engine, FileRecord, Matcher};
 use codrop_transport as net;
@@ -26,9 +29,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
+use waifu::{Mood, Style};
 
 /// Snapshot the daemon writes to `<dir>/.codrop/status.json` for `status`/`stop` to read.
 #[derive(Serialize, Deserialize)]
@@ -38,6 +43,12 @@ struct Status {
     files: usize,
     peers: Vec<PeerStatus>,
     updated_ms: i64,
+    /// Unix ms of our last push to a peer / of the last peer change applied here (0 = never).
+    /// Defaulted so a status.json from an older daemon still parses.
+    #[serde(default)]
+    last_sent_ms: i64,
+    #[serde(default)]
+    last_recv_ms: i64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -49,6 +60,13 @@ struct PeerStatus {
 /// Live connections to peers (inbound + the outbound `--peer` link).
 type PeerSet = Arc<Mutex<Vec<Connection>>>;
 
+/// Unix ms of our last push to any peer (0 = never) — the "sending" mood in `codrop status`.
+type LastSent = Arc<AtomicI64>;
+
+fn mark_sent(last_sent: &LastSent) {
+    last_sent.store(now_ms(), Ordering::Relaxed);
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -57,7 +75,8 @@ async fn main() -> Result<()> {
         Some("id") => id_cmd(&args),
         Some("pair") | Some("trust") => pair_cmd(&args),
         Some("ignore") => ignore_cmd(&args),
-        Some("status") => status_cmd(&args),
+        Some("status") => status_cmd(&args).await,
+        Some("waifu") => waifu_cmd(&args),
         Some("stop") => stop_cmd(&args),
         Some("--help") | Some("-h") | Some("help") | None => {
             print_help();
@@ -135,8 +154,11 @@ USAGE:                        (<dir> is optional everywhere — defaults to the 
     codrop pair   [<dir>] <endpoint-id>       Pair <dir> with a peer (trust it + dial it)
     codrop ignore [<dir>] <file|subdir|glob>  Stop syncing matching paths (writes .codropignore)
     codrop id     [<dir>]                      Print <dir>'s stable endpoint id
-    codrop status [<dir>]                      Daemon status: connected peers + sync state
+    codrop status [<dir>] [--watch]            Daemon status: connected peers + sync state
+                                              (--watch / -w keeps it live, animated)
     codrop stop   [<dir>]                      Stop the daemon running for <dir>
+    codrop waifu  [<dir>] [<name>|off]         List waifus, or pick the one shown by `status`
+    codrop waifu  show [<name>]               Preview a waifu's four moods
     codrop --help                             Show this help
     codrop --version                          Show the version
 
@@ -159,6 +181,9 @@ NOTES:
       with `codrop ignore <pattern>` (or edit <dir>/.codropignore, gitignore syntax).
       Ignores are sender-side and sync between peers as .codropignore propagates.
     • State lives in <dir>/.codrop, added to .gitignore automatically.
+    • `codrop status` shows the folder's waifu sending, receiving, waiting, or disconnected —
+      a real image in Ghostty/kitty/WezTerm/iTerm2, pixel art elsewhere (CODROP_IMAGES=off to
+      disable images). Custom art: <mood>.png files in ~/.config/codrop/waifus/<name>/.
 "
     );
 }
@@ -255,38 +280,292 @@ fn pair_peer(dir: &Path, id: EndpointId) -> Result<()> {
     Ok(())
 }
 
-/// Read the daemon's published status for `<dir>` and print peers + sync state.
-fn status_cmd(args: &[String]) -> Result<()> {
-    let dir = dir_or_cwd(args.get(2))?;
-    let status = match read_status(&dir)? {
+/// Read the daemon's published status for `<dir>` and print peers + sync state, acted out by the
+/// folder's waifu. `--watch` redraws it live until ctrl-c.
+async fn status_cmd(args: &[String]) -> Result<()> {
+    let rest = &args[2.min(args.len())..];
+    let watch = rest.iter().any(|a| a == "--watch" || a == "-w");
+    let dir = dir_or_cwd(rest.iter().find(|a| !a.starts_with('-')))?;
+    if watch {
+        return watch_status(&dir).await;
+    }
+    let (mood, info) = status_report(&dir)?;
+    let mut painter = waifu::style().map(|style| waifu::Painter::new(style, false));
+    print!("{}", present(painter.as_mut(), &dir, mood, 0, info));
+    Ok(())
+}
+
+/// The daemon's current mood plus the plain status text for `<dir>`.
+fn status_report(dir: &Path) -> Result<(Mood, Vec<String>)> {
+    let status = match read_status(dir)? {
         Some(s) => s,
         None => {
-            println!("codrop: not running for {} (no daemon)", dir.display());
-            return Ok(());
+            let line = format!("codrop: not running for {} (no daemon)", dir.display());
+            return Ok((Mood::Disconnected, vec![line]));
         }
     };
     if !pid_alive(status.pid) {
-        println!(
+        let line = format!(
             "codrop: not running ({} — last pid {} is gone)",
             dir.display(),
             status.pid
         );
-        return Ok(());
+        return Ok((Mood::Disconnected, vec![line]));
     }
 
-    let age = (now_ms() - status.updated_ms).max(0) / 1000;
-    println!("codrop: running (pid {})", status.pid);
-    println!("  endpoint id: {}", status.endpoint_id);
-    println!("  tracking:    {} files", status.files);
-    println!("  status:      live ({age}s ago)");
+    let now = now_ms();
+    let age = (now - status.updated_ms).max(0) / 1000;
+    let mut lines = vec![
+        format!("codrop: running (pid {})", status.pid),
+        format!("  endpoint id: {}", status.endpoint_id),
+        format!("  tracking:    {} files", status.files),
+        format!("  status:      live ({age}s ago)"),
+    ];
     if status.peers.is_empty() {
-        println!("  peers:       none connected");
+        lines.push("  peers:       none connected".to_string());
     } else {
-        println!("  peers:       {} connected", status.peers.len());
+        lines.push(format!("  peers:       {} connected", status.peers.len()));
         for p in &status.peers {
             let mark = if p.connected { "●" } else { "○" };
-            println!("    {mark} {}", p.id);
+            lines.push(format!("    {mark} {}", p.id));
         }
+    }
+    let mood = Mood::derive(
+        true,
+        status.peers.len(),
+        status.last_sent_ms,
+        status.last_recv_ms,
+        now,
+    );
+    Ok((mood, lines))
+}
+
+/// Dress up `info` with the folder's waifu acting out `mood`: her picture beside the text on a
+/// color terminal, a kaomoji line under NO_COLOR, and `info` untouched when piped (no `painter`)
+/// or after `codrop waifu off`. Every line ends in a newline.
+fn present(
+    painter: Option<&mut waifu::Painter>,
+    dir: &Path,
+    mood: Mood,
+    frame: usize,
+    info: Vec<String>,
+) -> String {
+    // On a terminal, clear each line's leftovers (for `--watch` redraws); pipes stay plain.
+    let eol = if painter.is_some() { "\x1b[K\n" } else { "\n" };
+    let plain = |lines: Vec<String>| {
+        lines
+            .iter()
+            .map(|l| format!("{l}{eol}"))
+            .collect::<String>()
+    };
+    let (Some(painter), waifu::Choice::On(ch)) = (painter, waifu::load_choice(dir)) else {
+        return plain(info);
+    };
+    let name = ch.styled_name(painter.style);
+    let Some(art) = painter.art(&ch, mood, frame) else {
+        // Style::Plain: a kaomoji instead of art.
+        let mut out = vec![
+            format!("{}  {name}: {}", mood.kaomoji(), ch.line(mood)),
+            String::new(),
+        ];
+        out.extend(info);
+        return plain(out);
+    };
+    let (dim, reset) = (waifu::DIM, waifu::RESET);
+    let mut text = vec![
+        format!("{name} {dim}·{reset} {}", mood.label()),
+        format!("{dim}“{}”{reset}", ch.line(mood)),
+        String::new(),
+    ];
+    text.extend(info);
+    waifu::beside(&art, &text)
+}
+
+/// `status --watch`: redraw the status (and the waifu's animation) in place until ctrl-c. Re-reads
+/// the folder's waifu each frame, so `codrop waifu <name>` elsewhere swaps her in live.
+async fn watch_status(dir: &Path) -> Result<()> {
+    use std::io::Write;
+    let Some(style) = waifu::style() else {
+        return Err(anyhow!("codrop status --watch needs a terminal"));
+    };
+    const TICK: Duration = Duration::from_millis(250);
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+    let mut painter = waifu::Painter::new(style, true);
+    let mut out = std::io::stdout();
+    print!("\x1b[?25l\x1b[2J"); // hide the cursor, clear the screen
+    let mut tick = 0usize;
+    let result: Result<()> = loop {
+        let (mood, mut info) = status_report(dir)
+            .unwrap_or_else(|e| (Mood::Disconnected, vec![format!("codrop: {e}")]));
+        info.push(String::new());
+        info.push("watching — ctrl-c to stop".to_string());
+        // A resize moves things around: make the painter redraw the image.
+        painter.layout_salt = waifu::term_width();
+        // Animation advances every other tick (~2 fps); the data refreshes every tick.
+        let body = present(Some(&mut painter), dir, mood, tick / 2, info);
+        // Lines arrive pre-cleared (never over the art); also clear anything left below from a
+        // taller previous frame.
+        let frame = format!("\x1b[H{body}\x1b[J");
+        if let Err(e) = out.write_all(frame.as_bytes()).and_then(|_| out.flush()) {
+            break Err(e.into());
+        }
+        tick = tick.wrapping_add(1);
+        tokio::select! {
+            _ = &mut ctrl_c => break Ok(()),
+            _ = tokio::time::sleep(TICK) => {}
+        }
+    };
+    print!("{}\x1b[?25h", painter.cleanup()); // free old frames, restore the cursor
+    println!();
+    result
+}
+
+/// `codrop waifu …`: list the cast, preview one, or pick the one `status` shows for `<dir>`.
+fn waifu_cmd(args: &[String]) -> Result<()> {
+    let rest: Vec<&str> = args.iter().skip(2).map(String::as_str).collect();
+    let cwd = dir_or_cwd(None)?;
+    match rest.as_slice() {
+        [] => waifu_list(&cwd),
+        ["show"] => match waifu::load_choice(&cwd) {
+            waifu::Choice::On(ch) => waifu_show(&ch),
+            waifu::Choice::Off => waifu_show(&find_waifu(&cwd, waifu::default_waifu().name)?),
+        },
+        ["show", name, ..] => waifu_show(&find_waifu(&cwd, name)?),
+        // A lone argument is a waifu name — unless it names no waifu but an existing directory,
+        // in which case list the cast for that folder.
+        [x] if parse_choice(&cwd, x).is_err() && Path::new(x).is_dir() => waifu_list(Path::new(x)),
+        [name] => waifu_set(&cwd, parse_choice(&cwd, name)?),
+        [dir, name, ..] => {
+            let dir = Path::new(dir);
+            waifu_set(dir, parse_choice(dir, name)?)
+        }
+    }
+}
+
+fn find_waifu(dir: &Path, name: &str) -> Result<waifu::Character> {
+    waifu::resolve(dir, name).ok_or_else(|| {
+        anyhow!(
+            "unknown waifu '{name}' (choose from: {}, or off)",
+            waifu::roster_names(dir)
+        )
+    })
+}
+
+fn parse_choice(dir: &Path, name: &str) -> Result<waifu::Choice> {
+    match name {
+        "off" | "none" => Ok(waifu::Choice::Off),
+        _ => find_waifu(dir, name).map(waifu::Choice::On),
+    }
+}
+
+fn waifu_set(dir: &Path, choice: waifu::Choice) -> Result<()> {
+    waifu::save_choice(dir, &choice)?;
+    // Creating .codrop here too → keep it consistent with `run` and out of git.
+    codrop_sync_engine::ignore_state_in_git(dir, &dir.join(".codrop"));
+    let ch = match choice {
+        waifu::Choice::Off => {
+            println!(
+                "codrop: waifu off for {} — `codrop status` shows plain text",
+                dir.display()
+            );
+            return Ok(());
+        }
+        waifu::Choice::On(ch) => ch,
+    };
+    let text = vec![
+        format!("codrop: {} now watches over {}", ch.name, dir.display()),
+        format!("  see her moods: codrop waifu show {}", ch.name),
+        "  see her live:  codrop status --watch".to_string(),
+    ];
+    let mut painter = waifu::style().map(|style| waifu::Painter::new(style, false));
+    match painter.as_mut().and_then(|p| p.art(&ch, Mood::Sending, 0)) {
+        Some(art) => {
+            let style = painter.as_ref().map_or(Style::Plain, |p| p.style);
+            let (dim, reset) = (waifu::DIM, waifu::RESET);
+            let mut t = vec![
+                ch.styled_name(style),
+                format!("{dim}“{}”{reset}", ch.line(Mood::Sending)),
+                String::new(),
+            ];
+            t.extend(text);
+            print!("{}", waifu::beside(&art, &t));
+        }
+        None => text.iter().for_each(|l| println!("{l}")),
+    }
+    Ok(())
+}
+
+fn waifu_list(dir: &Path) -> Result<()> {
+    let current = match waifu::load_choice(dir) {
+        waifu::Choice::On(ch) => Some(ch.name),
+        waifu::Choice::Off => None,
+    };
+    let roster = waifu::roster(dir);
+    if let Some(mut painter) = waifu::style().map(|style| waifu::Painter::new(style, false)) {
+        let cards: Vec<(waifu::Art, String)> = roster
+            .iter()
+            .filter_map(|ch| {
+                let art = painter.art(ch, Mood::Waiting, 0)?;
+                let mark = if current.as_deref() == Some(&ch.name) {
+                    " ♥"
+                } else {
+                    ""
+                };
+                Some((art, format!("{}{mark}", ch.styled_name(painter.style))))
+            })
+            .collect();
+        if !cards.is_empty() {
+            print!("{}", waifu::tile(&cards, waifu::term_width()));
+            println!();
+        }
+    }
+    println!(
+        "codrop waifus for {} (current: {}):",
+        dir.display(),
+        current.as_deref().unwrap_or("off")
+    );
+    for ch in &roster {
+        let mark = if current.as_deref() == Some(&ch.name) {
+            "♥"
+        } else {
+            " "
+        };
+        println!("  {mark} {:<8} {}", ch.name, ch.blurb());
+    }
+    println!();
+    println!("  pick:    codrop waifu <name>        (or `off` for plain status)");
+    println!("  preview: codrop waifu show <name>");
+    println!("  custom:  put sending/receiving/waiting/disconnected.png in");
+    println!("           ~/.config/codrop/waifus/<name>/ (or <dir>/.codrop/waifus/<name>/)");
+    Ok(())
+}
+
+fn waifu_show(ch: &waifu::Character) -> Result<()> {
+    let mut painter = waifu::style().map(|style| waifu::Painter::new(style, false));
+    let style = painter.as_ref().map(|p| p.style);
+    let title = match style {
+        Some(style) => ch.styled_name(style),
+        None => waifu::capitalize(&ch.name),
+    };
+    println!("{title} — {}\n", ch.blurb());
+    if let Some(painter) = painter.as_mut() {
+        let cards: Vec<(waifu::Art, String)> = Mood::ALL
+            .iter()
+            .filter_map(|&mood| Some((painter.art(ch, mood, 0)?, mood.label().to_string())))
+            .collect();
+        if !cards.is_empty() {
+            print!("{}", waifu::tile(&cards, waifu::term_width()));
+            println!();
+        }
+    }
+    for mood in Mood::ALL {
+        let face = if style == Some(Style::Plain) {
+            format!("{}  ", mood.kaomoji())
+        } else {
+            String::new()
+        };
+        println!("  {:<13} {face}“{}”", mood.label(), ch.line(mood));
     }
     Ok(())
 }
@@ -339,22 +618,29 @@ fn pid_alive(pid: u32) -> bool {
 }
 
 /// Periodically publish the daemon's live status to `<state>/status.json`.
+/// Every second, so `status --watch` catches a send/receive while the waifu still acts it out.
 fn spawn_status_writer(
     state_dir: PathBuf,
     endpoint: Endpoint,
     engine: Arc<Engine>,
     peers: PeerSet,
+    last_sent: LastSent,
 ) {
     tokio::spawn(async move {
         loop {
-            let snapshot = snapshot_status(&endpoint, &engine, &peers).await;
+            let snapshot = snapshot_status(&endpoint, &engine, &peers, &last_sent).await;
             let _ = write_status(&state_dir, &snapshot);
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
     });
 }
 
-async fn snapshot_status(endpoint: &Endpoint, engine: &Engine, peers: &PeerSet) -> Status {
+async fn snapshot_status(
+    endpoint: &Endpoint,
+    engine: &Engine,
+    peers: &PeerSet,
+    last_sent: &LastSent,
+) -> Status {
     let mut set = peers.lock().await;
     set.retain(|c| c.close_reason().is_none());
     let mut seen = HashSet::new();
@@ -377,6 +663,8 @@ async fn snapshot_status(endpoint: &Endpoint, engine: &Engine, peers: &PeerSet) 
         files,
         peers: peer_list,
         updated_ms: now_ms(),
+        last_sent_ms: last_sent.load(Ordering::Relaxed),
+        last_recv_ms: engine.last_applied_ms(),
     }
 }
 
@@ -524,6 +812,7 @@ async fn run(args: &[String]) -> Result<()> {
     println!("  paired with {} peer(s)", paired.len());
 
     let peers: PeerSet = Arc::new(Mutex::new(Vec::new()));
+    let last_sent: LastSent = Arc::new(AtomicI64::new(0));
 
     spawn_accept_loop(
         endpoint.clone(),
@@ -532,13 +821,20 @@ async fn run(args: &[String]) -> Result<()> {
         trusted.clone(),
     );
     for &pid in &paired {
-        spawn_peer_link(endpoint.clone(), engine.clone(), peers.clone(), pid);
+        spawn_peer_link(
+            endpoint.clone(),
+            engine.clone(),
+            peers.clone(),
+            last_sent.clone(),
+            pid,
+        );
     }
     spawn_status_writer(
         root.join(".codrop"),
         endpoint.clone(),
         engine.clone(),
         peers.clone(),
+        last_sent.clone(),
     );
 
     // File watcher on a dedicated thread; events bridged to this async loop.
@@ -582,14 +878,14 @@ async fn run(args: &[String]) -> Result<()> {
                 let Some(rec) = engine.index().get(&obs.path)? else {
                     continue;
                 };
-                broadcast(&peers, &rec).await;
+                broadcast(&peers, &last_sent, &rec).await;
             }
             Err(_) => {
                 // gone → possible deletion of a tracked file → tombstone + propagate
                 match engine.observe_delete(&path) {
                     Ok(Some(tomb)) => {
                         println!("deleted: {}", tomb.path);
-                        broadcast(&peers, &tomb).await;
+                        broadcast(&peers, &last_sent, &tomb).await;
                     }
                     Ok(None) => {} // not a tracked live file (dir, temp, already gone)
                     Err(e) => eprintln!("observe_delete {}: {e}", path.display()),
@@ -636,7 +932,13 @@ fn spawn_accept_loop(
 }
 
 /// Keep the outbound `--peer` link alive: (re)connect, converge, register, and serve it.
-fn spawn_peer_link(endpoint: Endpoint, engine: Arc<Engine>, peers: PeerSet, peer: EndpointId) {
+fn spawn_peer_link(
+    endpoint: Endpoint,
+    engine: Arc<Engine>,
+    peers: PeerSet,
+    last_sent: LastSent,
+    peer: EndpointId,
+) {
     tokio::spawn(async move {
         loop {
             // Drop dead links, then connect if we don't already have a live one to `peer`.
@@ -664,7 +966,7 @@ fn spawn_peer_link(endpoint: Endpoint, engine: Arc<Engine>, peers: PeerSet, peer
                         Ok(stats) => println!("  initial pull: {stats:?}"),
                         Err(e) => eprintln!("  initial pull failed: {e}"),
                     }
-                    if let Err(e) = push_all(&engine, &conn).await {
+                    if let Err(e) = push_all(&engine, &conn, &last_sent).await {
                         eprintln!("  initial push failed: {e}");
                     }
                 }
@@ -676,8 +978,11 @@ fn spawn_peer_link(endpoint: Endpoint, engine: Arc<Engine>, peers: PeerSet, peer
 
 /// Notify every live peer of a changed record; prune any connections that have closed. The
 /// peer pulls only the chunks it's missing.
-async fn broadcast(peers: &PeerSet, rec: &FileRecord) {
+async fn broadcast(peers: &PeerSet, last_sent: &LastSent, rec: &FileRecord) {
     let conns: Vec<Connection> = peers.lock().await.clone();
+    if !conns.is_empty() {
+        mark_sent(last_sent);
+    }
     let mut pushed = 0;
     for conn in &conns {
         match net::push(conn, rec).await {
@@ -693,8 +998,9 @@ async fn broadcast(peers: &PeerSet, rec: &FileRecord) {
 
 /// Notify a peer of every locally-indexed record (initial convergence). The peer pulls only the
 /// chunks it lacks, and skips content it already has.
-async fn push_all(engine: &Engine, conn: &Connection) -> Result<()> {
+async fn push_all(engine: &Engine, conn: &Connection, last_sent: &LastSent) -> Result<()> {
     for rec in engine.local_records()? {
+        mark_sent(last_sent);
         net::push(conn, &rec).await?;
     }
     Ok(())
@@ -753,4 +1059,16 @@ fn scan(engine: &Engine, matcher: &Matcher, root: &Path) -> Result<usize> {
         }
     }
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_from_an_older_daemon_still_parses() {
+        let old = r#"{"pid":1,"endpoint_id":"x","files":2,"peers":[],"updated_ms":3}"#;
+        let s: Status = serde_json::from_str(old).unwrap();
+        assert_eq!((s.last_sent_ms, s.last_recv_ms), (0, 0));
+    }
 }

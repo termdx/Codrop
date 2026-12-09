@@ -9,6 +9,7 @@ use crate::store::BlobStore;
 use crate::vclock::Causality;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Outcome of observing a path.
@@ -58,6 +59,9 @@ pub struct Engine {
     /// (streams are handled in parallel) can't race into a spurious conflict. `apply_incoming`
     /// is fully synchronous, so this is only ever held briefly and never across network I/O.
     apply_lock: std::sync::Mutex<()>,
+    /// Wall-clock ms of the last peer record that actually changed our tree (0 = never). Lets the
+    /// daemon tell "receiving" apart from idle without the transport having to report back.
+    last_applied_ms: AtomicI64,
 }
 
 impl Engine {
@@ -79,6 +83,7 @@ impl Engine {
             index,
             device_id,
             apply_lock: std::sync::Mutex::new(()),
+            last_applied_ms: AtomicI64::new(0),
         })
     }
 
@@ -239,14 +244,26 @@ impl Engine {
         ensure_safe_rel(&remote.path)?;
         // Serialize the evaluate→apply sequence against concurrent applies (parallel streams).
         let _apply = self.apply_lock.lock().unwrap();
-        match self.evaluate(remote)? {
-            SyncAction::Skip => Ok(ApplyOutcome::Skipped),
+        let outcome = match self.evaluate(remote)? {
+            SyncAction::Skip => ApplyOutcome::Skipped,
             SyncAction::Fetch => {
                 self.apply_remote(remote)?;
-                Ok(ApplyOutcome::Applied)
+                ApplyOutcome::Applied
             }
-            SyncAction::Conflict => self.resolve_conflict(remote),
+            SyncAction::Conflict => self.resolve_conflict(remote)?,
+        };
+        if matches!(
+            outcome,
+            ApplyOutcome::Applied | ApplyOutcome::Conflicted { .. }
+        ) {
+            self.last_applied_ms.store(now_ms(), Ordering::Relaxed);
         }
+        Ok(outcome)
+    }
+
+    /// When a peer's change last landed in our tree (unix ms; 0 if never this session).
+    pub fn last_applied_ms(&self) -> i64 {
+        self.last_applied_ms.load(Ordering::Relaxed)
     }
 
     /// Apply a record that causally supersedes ours: delete (tombstone) or materialize from the

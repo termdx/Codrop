@@ -23,6 +23,11 @@ codrop-sync-engine.workspace = true
 codrop-transport.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# Renders the waifu illustrations. No default features: no text/fonts/raster images needed.
+resvg = { version = "0.51", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true   # setsid()/kill() for --detach, stop, status
+
+[dev-dependencies]
+tempfile.workspace = true
