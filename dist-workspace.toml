@@ -19,6 +19,9 @@ publish-jobs = ["homebrew"]
 targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu"]
 # Where to host releases
 hosting = "github"
+# release.yml is hand-patched (the Homebrew publish job runs on a GitHub-hosted runner; see the
+# comment there), so don't let `dist` fail the release for it differing from what it'd generate.
+allow-dirty = ["ci"]
 
 # Run dist's orchestration jobs (plan, build-global-artifacts, host, publish, announce) on
 # Blacksmith's faster runners. The special `global` key targets the non-build jobs; per-target
