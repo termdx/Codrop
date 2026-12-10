@@ -16,9 +16,11 @@
 //! Echo loops are impossible: an applied push lands in the index, so the watcher's `observe()`
 //! of that write is a no-op (content-addressing).
 
+mod picker;
+mod upgrade;
 mod waifu;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use codrop_sync_engine::{Engine, FileRecord, Matcher};
 use codrop_transport as net;
 use iroh::endpoint::Connection;
@@ -78,6 +80,7 @@ async fn main() -> Result<()> {
         Some("status") => status_cmd(&args).await,
         Some("waifu") => waifu_cmd(&args),
         Some("stop") => stop_cmd(&args),
+        Some("upgrade") | Some("update") => upgrade::upgrade_cmd(&args),
         Some("--help") | Some("-h") | Some("help") | None => {
             print_help();
             Ok(())
@@ -157,8 +160,13 @@ USAGE:                        (<dir> is optional everywhere — defaults to the 
     codrop status [<dir>] [--watch]            Daemon status: connected peers + sync state
                                               (--watch / -w keeps it live, animated)
     codrop stop   [<dir>]                      Stop the daemon running for <dir>
-    codrop waifu  [<dir>] [<name>|off]         List waifus, or pick the one shown by `status`
+    codrop waifu  [<dir>]                      Pick the waifu shown by `status` (interactive)
+    codrop waifu  [<dir>] <name>|off           Set it directly
+    codrop waifu  list [<dir>]                 List the cast
     codrop waifu  show [<name>]               Preview a waifu's four moods
+    codrop upgrade [--check]                   Update the `codrop` on your PATH to the latest
+                                              release, via however it was installed (brew,
+                                              cargo, installer); --check only reports
     codrop --help                             Show this help
     codrop --version                          Show the version
 
@@ -425,20 +433,52 @@ async fn watch_status(dir: &Path) -> Result<()> {
 fn waifu_cmd(args: &[String]) -> Result<()> {
     let rest: Vec<&str> = args.iter().skip(2).map(String::as_str).collect();
     let cwd = dir_or_cwd(None)?;
+    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     match rest.as_slice() {
-        [] => waifu_list(&cwd),
+        [] if interactive => waifu_pick(&cwd),
+        [] | ["list"] => waifu_list(&cwd),
+        ["list", dir, ..] => waifu_list(Path::new(dir)),
+        ["pick"] => waifu_pick(&cwd),
+        ["pick", dir, ..] => waifu_pick(Path::new(dir)),
         ["show"] => match waifu::load_choice(&cwd) {
             waifu::Choice::On(ch) => waifu_show(&ch),
             waifu::Choice::Off => waifu_show(&find_waifu(&cwd, waifu::default_waifu().name)?),
         },
         ["show", name, ..] => waifu_show(&find_waifu(&cwd, name)?),
         // A lone argument is a waifu name — unless it names no waifu but an existing directory,
-        // in which case list the cast for that folder.
-        [x] if parse_choice(&cwd, x).is_err() && Path::new(x).is_dir() => waifu_list(Path::new(x)),
+        // in which case pick (or, piped, list) for that folder.
+        [x] if parse_choice(&cwd, x).is_err() && Path::new(x).is_dir() => {
+            if interactive {
+                waifu_pick(Path::new(x))
+            } else {
+                waifu_list(Path::new(x))
+            }
+        }
         [name] => waifu_set(&cwd, parse_choice(&cwd, name)?),
         [dir, name, ..] => {
             let dir = Path::new(dir);
             waifu_set(dir, parse_choice(dir, name)?)
+        }
+    }
+}
+
+/// The interactive picker: an OpenTUI overlay in release builds, a numbered prompt otherwise.
+fn waifu_pick(dir: &Path) -> Result<()> {
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        bail!("the waifu picker needs a terminal — use `codrop waifu <name>` instead");
+    }
+    if !dir.is_dir() {
+        bail!("no such folder: {}", dir.display());
+    }
+    match picker::pick(dir)? {
+        Some(name) => waifu_set(dir, parse_choice(dir, &name)?),
+        None => {
+            let kept = match waifu::load_choice(dir) {
+                waifu::Choice::On(ch) => ch.name,
+                waifu::Choice::Off => "off".to_string(),
+            };
+            println!("codrop: no change — {} keeps {kept}", dir.display());
+            Ok(())
         }
     }
 }
@@ -534,7 +574,8 @@ fn waifu_list(dir: &Path) -> Result<()> {
         println!("  {mark} {:<8} {}", ch.name, ch.blurb());
     }
     println!();
-    println!("  pick:    codrop waifu <name>        (or `off` for plain status)");
+    println!("  pick:    codrop waifu               (interactive picker)");
+    println!("           codrop waifu <name>        (or `off` for plain status)");
     println!("  preview: codrop waifu show <name>");
     println!("  custom:  put sending/receiving/waiting/disconnected.png in");
     println!("           ~/.config/codrop/waifus/<name>/ (or <dir>/.codrop/waifus/<name>/)");

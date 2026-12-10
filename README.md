@@ -44,7 +44,8 @@ Building from source additionally requires **Rust ≥ 1.91**.
 
 ## Installation
 
-After any method below, verify with `codrop --version`.
+After any method below, verify with `codrop --version`. To update later, run `codrop upgrade`
+— it upgrades whichever copy `codrop` actually runs, through the channel it came from.
 
 ### Homebrew
 
@@ -77,6 +78,12 @@ downloading a prebuilt binary:
 cargo install codrop
 ```
 
+> This build has no full-screen waifu picker (`codrop waifu` asks with a numbered prompt
+> instead): the picker uses [OpenTUI](https://opentui.com), whose prebuilt native library cargo
+> can't fetch on its own. To include it, fetch the library first:
+> `eval "$(scripts/fetch-opentui.sh)" && cargo install --path crates/daemon --features tui`
+> from a checkout.
+
 > If `codrop` isn't found afterwards, add Cargo's bin dir to your shell profile:
 > `export PATH="$HOME/.cargo/bin:$PATH"`.
 
@@ -97,6 +104,21 @@ cargo build --release                    # binaries land in target/release/
 ln -sf "$PWD/target/release/codrop" ~/.local/bin/codrop   # ensure ~/.local/bin is on PATH
 ```
 
+### Upgrading
+
+```bash
+codrop upgrade --check      # is there a newer release?
+codrop upgrade              # install it
+```
+
+`codrop upgrade` resolves `codrop` the way your shell does (first match on `PATH`) and upgrades
+*that* binary the same way it was installed: `brew upgrade` for Homebrew, `cargo install` for
+cargo, or a checksum-verified download for the shell installer and hand-copied binaries. That
+matters when a machine has more than one copy, e.g. Homebrew's in `/opt/homebrew/bin` shadowing a
+newer `cargo install` in `~/.cargo/bin`: upgrading through the other channel changes nothing you
+run. Any shadowed copies are listed with the command that removes them. Restart running daemons
+afterwards, since they keep running the old binary.
+
 ## Usage — the `codrop` daemon
 
 `<dir>` is **optional on every command** — omit it and Codrop uses the current directory, so you
@@ -110,8 +132,11 @@ codrop ignore [<dir>] <file|subdir|glob>               stop syncing matching pat
 codrop id     [<dir>]                                  print <dir>'s stable endpoint id
 codrop status [<dir>] [--watch]                        show connected peers + sync state (--watch: live)
 codrop stop   [<dir>]                                  stop the daemon for <dir>
-codrop waifu  [<dir>] [<name>|off]                     list waifus, or pick the one `status` shows
+codrop waifu  [<dir>]                                  pick the waifu `status` shows (interactive)
+codrop waifu  [<dir>] <name>|off                       set it directly
+codrop waifu  list [<dir>]                             list the cast
 codrop waifu  show [<name>]                            preview a waifu's four moods
+codrop upgrade [--check]                               update the `codrop` on your PATH
 codrop --help | --version
 ```
 
@@ -174,9 +199,9 @@ codrop stop ~/code          # stop it
 picks its own:
 
 ```bash
-codrop waifu                # meet the cast: hikari, yuki, mochi, kuro
+codrop waifu                # pick one: hikari, yuki, mochi, kuro (↑↓ choose, ←→ moods, enter)
 codrop waifu show kuro      # preview all four of her moods
-codrop waifu kuro           # she now watches over this folder (saved in .codrop/waifu)
+codrop waifu kuro           # or set her directly (saved in .codrop/waifu)
 codrop status --watch       # live, animated status until ctrl-c
 codrop waifu off            # plain status, no mascot
 ```
@@ -252,8 +277,15 @@ crates/
 ├── transport/        iroh p2p transport + sync protocol  (codrop-net)
 ├── daemon/           the codrop live-sync daemon
 └── watcher-daemon/   standalone filesystem watcher
+scripts/
+└── fetch-opentui.sh  fetch + verify OpenTUI's native library (for `--features tui`)
+third_party/
+└── opentui-notices/  license notices shipped with the release binaries
 ```
 
 ## License
 
-Codrop is released under the [MIT License](LICENSE).
+Codrop is released under the [MIT License](LICENSE). Release binaries statically link
+[OpenTUI](https://opentui.com)'s native library, which bundles third-party code including
+LGPL-2.1 FFmpeg; its notices ship in each release archive's `opentui-notices/` folder (also in
+[`third_party/opentui-notices/`](third_party/opentui-notices/)).

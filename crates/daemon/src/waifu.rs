@@ -34,7 +34,7 @@
 //! | `e`  | iris (dark)        | `C`  | cloud                  |
 //! | `W`  | eye shine          |      |                        |
 
-mod gfx;
+pub mod gfx;
 mod illust;
 
 use std::collections::HashMap;
@@ -687,10 +687,29 @@ impl Character {
         }
     }
 
+    /// Her signature color (a built-in's hair; pink for fully custom waifus).
+    pub fn accent(&self) -> (u8, u8, u8) {
+        self.builtin.map_or((255, 150, 190), Waifu::accent)
+    }
+
+    /// Her picture for `mood` as PNG bytes: custom art as-is, or the built-in illustration
+    /// rasterized at `px`×`px` (animation `frame`, wrapping).
+    #[cfg_attr(not(feature = "tui"), allow(dead_code))]
+    pub fn png(&self, mood: Mood, frame: usize, px: u32) -> Option<Vec<u8>> {
+        match (self.custom_png(mood), self.builtin) {
+            (Some(path), _) => std::fs::read(path).ok(),
+            (None, Some(w)) => {
+                let frame = frame % illust::frame_count(mood);
+                gfx::png(&illust::svg(w.illust, mood, frame), px).ok()
+            }
+            (None, None) => None,
+        }
+    }
+
     /// Her name, bold and tinted in her signature color.
     pub fn styled_name(&self, style: Style) -> String {
         let name = capitalize(&self.name);
-        let accent = self.builtin.map_or((255, 150, 190), Waifu::accent);
+        let accent = self.accent();
         match style {
             Style::Plain => name,
             _ => format!("\x1b[1m{}{name}{RESET}", sgr(style, 38, accent)),
@@ -707,7 +726,8 @@ impl Character {
             .find(|p| p.is_file())
     }
 
-    fn frame_count(&self, mood: Mood) -> usize {
+    /// How many animation frames she has for `mood`.
+    pub fn frame_count(&self, mood: Mood) -> usize {
         if self.custom_png(mood).is_some() {
             1
         } else {
@@ -739,7 +759,7 @@ fn has_art(dir: &Path) -> bool {
 /// words the `waifu` command uses.
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
-        && !matches!(name, "off" | "none" | "show")
+        && !matches!(name, "off" | "none" | "show" | "list" | "pick")
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')

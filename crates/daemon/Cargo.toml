@@ -9,6 +9,13 @@ repository.workspace = true
 homepage.workspace = true
 readme.workspace = true
 
+[features]
+# The full-screen waifu picker (`codrop waifu`), built on OpenTUI. Off by default because OpenTUI
+# links a prebuilt native library that `cargo build` can't fetch on its own: set OPENTUI_LIB_DIR
+# to an extracted opentui-native-v<version>-<platform>.zip (same version as below). The release
+# binaries are built with it; without it, `codrop waifu` falls back to a numbered prompt.
+tui = ["dep:opentui"]
+
 [[bin]]
 name = "codrop"
 path = "src/main.rs"
@@ -25,6 +32,10 @@ serde.workspace = true
 serde_json.workspace = true
 # Renders the waifu illustrations. No default features: no text/fonts/raster images needed.
 resvg = { version = "0.51", default-features = false }
+# Verifies release tarballs in `codrop upgrade` (already in the tree via iroh).
+sha2 = "0.11"
+# Exact pin: the native library (OPENTUI_LIB_DIR) must be the same release as the crate.
+opentui = { version = "=0.9.17", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true   # setsid()/kill() for --detach, stop, status

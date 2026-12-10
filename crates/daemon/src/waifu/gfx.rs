@@ -38,18 +38,34 @@ pub fn detect() -> Option<Protocol> {
     detect_from(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
 }
 
-fn detect_from(env: impl Fn(&str) -> Option<String>) -> Option<Protocol> {
+/// True when inline images must not be sent at all: `CODROP_IMAGES=off`, or a terminal
+/// multiplexer (unless `CODROP_IMAGES` forces a protocol).
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+pub fn blocked() -> bool {
+    blocked_from(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+}
+
+fn blocked_from(env: impl Fn(&str) -> Option<String>) -> bool {
     match env("CODROP_IMAGES").as_deref() {
-        Some("off" | "0" | "no" | "false") => return None,
-        Some("kitty") => return Some(Protocol::Kitty),
-        Some("iterm" | "iterm2") => return Some(Protocol::Iterm),
+        Some("off" | "0" | "no" | "false") => return true,
+        Some("kitty" | "iterm" | "iterm2") => return false,
         _ => {}
     }
     // Multiplexers swallow (or mangle) image escapes unless specially configured — play safe.
     let term = env("TERM").unwrap_or_default();
-    if env("TMUX").is_some() || term.starts_with("screen") || term.starts_with("tmux") {
+    env("TMUX").is_some() || term.starts_with("screen") || term.starts_with("tmux")
+}
+
+fn detect_from(env: impl Fn(&str) -> Option<String>) -> Option<Protocol> {
+    match env("CODROP_IMAGES").as_deref() {
+        Some("kitty") => return Some(Protocol::Kitty),
+        Some("iterm" | "iterm2") => return Some(Protocol::Iterm),
+        _ => {}
+    }
+    if blocked_from(&env) {
         return None;
     }
+    let term = env("TERM").unwrap_or_default();
     let program = env("TERM_PROGRAM").unwrap_or_default();
     if program == "ghostty"
         || term == "xterm-ghostty"
@@ -238,5 +254,25 @@ mod tests {
             detect_from(env(&[("CODROP_IMAGES", "iterm")])),
             Some(Protocol::Iterm)
         );
+    }
+
+    #[test]
+    fn images_blocked_by_override_or_multiplexer() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        assert!(!blocked_from(env(&[("TERM_PROGRAM", "ghostty")])));
+        assert!(blocked_from(env(&[("CODROP_IMAGES", "off")])));
+        assert!(blocked_from(env(&[("TMUX", "/tmp/x")])));
+        assert!(blocked_from(env(&[("TERM", "screen-256color")])));
+        assert!(!blocked_from(env(&[
+            ("TMUX", "/tmp/x"),
+            ("CODROP_IMAGES", "kitty")
+        ])));
     }
 }

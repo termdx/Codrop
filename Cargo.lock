@@ -373,9 +373,11 @@ dependencies = [
  "libc",
  "notify",
  "notify-debouncer-full",
+ "opentui",
  "resvg",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
 ]
@@ -770,6 +772,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
  "block-buffer",
+ "const-oid",
  "crypto-common 0.2.2",
 ]
 
@@ -2657,6 +2660,23 @@ name = "openssl-probe"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
+
+[[package]]
+name = "opentui"
+version = "0.9.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2df3f7717bf647071799e899b634f8d50cf841455d7ae401398c0c8dc930a819"
+dependencies = [
+ "libc",
+ "opentui-sys",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "opentui-sys"
+version = "0.9.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c33ce61d5dfa4edfbe221ed3f3b3794aa3b274d6ff17a7131f79af47faba21a"
 
 [[package]]
 name = "papaya"

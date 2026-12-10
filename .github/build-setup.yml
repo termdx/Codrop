@@ -1,0 +1,6 @@
+# Extra steps dist splices into each build-local-artifacts job (dist-workspace.toml:
+# github-build-setup). The release binaries are built with `--features tui`, which links
+# OpenTUI's prebuilt native library.
+- name: Fetch OpenTUI native library
+  shell: bash
+  run: scripts/fetch-opentui.sh "${{ join(matrix.targets, ' ') }}"

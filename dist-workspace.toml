@@ -23,6 +23,14 @@ hosting = "github"
 # comment there), so don't let `dist` fail the release for it differing from what it'd generate.
 allow-dirty = ["ci"]
 
+# Release binaries include the OpenTUI waifu picker (the `tui` feature in crates/daemon/Cargo.toml).
+features = ["tui"]
+# OpenTUI's native library bundles LGPL FFmpeg and other third-party code: ship their notices.
+include = ["third_party/opentui-notices/"]
+# Fetch + verify OpenTUI's native library (OPENTUI_LIB_DIR) before each build — see
+# .github/build-setup.yml and scripts/fetch-opentui.sh.
+github-build-setup = "../build-setup.yml"
+
 # Run dist's orchestration jobs (plan, build-global-artifacts, host, publish, announce) on
 # Blacksmith's faster runners. The special `global` key targets the non-build jobs; per-target
 # build runners are left at dist's defaults.

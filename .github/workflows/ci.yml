@@ -21,3 +21,11 @@ jobs:
         run: cargo build --workspace
       - name: Test
         run: cargo test --workspace
+      # The release binaries are built with the `tui` feature (OpenTUI waifu picker), which links
+      # OpenTUI's prebuilt native library — check that build too.
+      - name: Fetch OpenTUI native library
+        run: scripts/fetch-opentui.sh x86_64-unknown-linux-gnu
+      - name: Clippy (tui)
+        run: cargo clippy -p codrop --all-targets --features tui -- -D warnings
+      - name: Test (tui)
+        run: cargo test -p codrop --features tui
